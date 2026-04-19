@@ -17,60 +17,120 @@
   canvas { width: 100%; height: 480px; background: #8881; border-radius: 6px; display: block; touch-action: none; cursor: grab; }
   canvas.dragging { cursor: grabbing; }
   #plot { width: 100%; height: 360px; }
-  .controls { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; font-size: 0.85rem; }
-  .controls label { display: flex; align-items: center; gap: 6px; }
-  .controls input[type=number] { width: 70px; }
-  .readout { font-variant-numeric: tabular-nums; font-size: 0.9rem; margin-top: 10px; display: flex; flex-wrap: wrap; gap: 14px; }
+  .sliders { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 18px; }
+  .sliders label { display: grid; grid-template-columns: 110px 1fr 56px; align-items: center; gap: 8px; font-size: 0.82rem; }
+  .sliders input[type=range] { width: 100%; }
+  .sliders output { text-align: right; font-variant-numeric: tabular-nums; opacity: 0.8; }
+  .readout { font-variant-numeric: tabular-nums; font-size: 0.9rem; margin-top: 12px; display: flex; flex-wrap: wrap; gap: 14px; }
   .readout span b { font-size: 1.05rem; }
   kbd { background: #8882; padding: 1px 6px; border-radius: 3px; font-size: 0.8em; }
 </style>
 </head>
 <body>
 <h1>Elbow flexion — drag the joints</h1>
-<p class="sub">Drag the <b>shoulder</b>, <b>elbow</b>, or <b>hand</b>. Gravity points down. Hold <kbd>shift</kbd> while dragging the elbow to keep the upper-arm length fixed.</p>
+<p class="sub">Drag the <b>shoulder</b> to translate, the <b>elbow</b> to rotate the upper arm, the <b>hand</b> to flex the elbow. Joints are clamped to anatomical ROM. Segment lengths come from the sliders.</p>
 
 <fieldset>
   <legend>Parameters</legend>
-  <div class="controls">
-    <label>Forearm mass <input type="number" id="mFore" value="1.5" step="0.1" min="0.1"> kg</label>
-    <label>Hand load <input type="number" id="mLoad" value="5" step="0.5" min="0"> kg</label>
-    <label>Biceps insertion <input type="number" id="ins" value="4" step="0.1" min="1" max="8"> cm</label>
+  <div class="sliders">
+    <label>Upper-arm length<input type="range" id="upperLen" min="0.20" max="0.40" step="0.005" value="0.30"><output id="upperLenV">0.30 m</output></label>
+    <label>Forearm length<input type="range" id="foreLen" min="0.20" max="0.40" step="0.005" value="0.27"><output id="foreLenV">0.27 m</output></label>
+    <label>Forearm mass<input type="range" id="mFore" min="0.5" max="3" step="0.05" value="1.5"><output id="mForeV">1.5 kg</output></label>
+    <label>Hand load<input type="range" id="mLoad" min="0" max="40" step="0.5" value="5"><output id="mLoadV">5 kg</output></label>
+    <label>Biceps insertion<input type="range" id="ins" min="2" max="7" step="0.1" value="4.0"><output id="insV">4.0 cm</output></label>
+    <label>Biceps origin<input type="range" id="orig" min="5" max="25" step="0.5" value="15"><output id="origV">15 % up upper arm</output></label>
+    <label>Tempo (s / full rep)<input type="range" id="tempo" min="0.5" max="8" step="0.1" value="3"><output id="tempoV">3.0 s</output></label>
   </div>
   <div class="readout">
-    <span>elbow angle: <b id="rAngle">–</b>°</span>
-    <span>forearm vs horiz: <b id="rPhi">–</b>°</span>
+    <span>elbow flex: <b id="rAngle">–</b>°</span>
+    <span>shoulder flex: <b id="rShoulder">–</b>°</span>
     <span>τ<sub>grav</sub>: <b id="rTau">–</b> N·m</span>
     <span>moment arm: <b id="rArm">–</b> cm</span>
     <span>biceps force: <b id="rF">–</b> N (<b id="rFkg">–</b> kgf)</span>
+    <span>work / rep: <b id="rWrep">–</b> J</span>
+    <span>impulse / rep: <b id="rIrep">–</b> N·s</span>
+  </div>
+  <div style="margin-top:10px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:0.85rem;">
+    <button id="optWork" type="button">Optimize for curl work</button>
+    <button id="optForce" type="button">Optimize for peak biceps force</button>
+    <span id="optInfo" style="opacity:0.75; font-variant-numeric:tabular-nums;"></span>
   </div>
 </fieldset>
 
 <div class="row" style="margin-top:12px">
-  <fieldset><legend>Side view</legend><canvas id="cv" width="700" height="480"></canvas></fieldset>
+  <fieldset><legend>Side view (gravity ↓)</legend><canvas id="cv" width="700" height="480"></canvas></fieldset>
   <fieldset><legend>Biceps force across elbow ROM (current pose & load)</legend><div id="plot"></div></fieldset>
 </div>
 
 <p style="font-size:0.78rem;opacity:0.65;margin-top:14px">
-Rigid forearm + point load at hand. τ<sub>grav</sub> about elbow = (m<sub>fore</sub>·g·L/2 + m<sub>load</sub>·g·L)·cos(φ), φ = forearm angle above horizontal.
-Biceps moment arm ≈ r·sin(θ<sub>elbow</sub>). No Hill model / antagonist yet.
+Rigid forearm + point load at hand. τ<sub>grav</sub> about elbow on (forearm + load); biceps moment arm ≈ r·sin(θ<sub>elbow</sub>). ROM: shoulder −60°…+180°, elbow 0°…150°. No Hill model / antagonist.
 </p>
 
 <script>
 const g = 9.81;
 const $ = id => document.getElementById(id);
+const D2R = Math.PI / 180, R2D = 180 / Math.PI;
 
-// Pose stored in world coords (meters). Origin = canvas center, +x right, +y up.
-const pose = {
-  shoulder: { x: -0.15, y:  0.20 },
-  elbow:    { x: -0.15, y: -0.10 },
-  hand:     { x:  0.12, y: -0.10 },
+// ROM (radians). Shoulder flex measured from neutral (arm hanging down): + = forward/up, − = back.
+const ROM = {
+  shoulder: { min: -60 * D2R, max: 180 * D2R },
+  elbow:    { min: 0, max: 145 * D2R }, // anatomical: 0° = full extension, ~145° = full flexion. No hyperextension, single direction.
 };
 
+// Pose state: shoulder world position + two joint angles.
+const state = {
+  shoulder: { x: -0.10, y: 0.18 },
+  shoulderFlex: 30 * D2R,   // shoulder angle from neutral-down, + = forward
+  elbowFlex:    90 * D2R,   // signed flex from full extension
+};
+
+const params = ['upperLen','foreLen','mFore','mLoad','ins','orig','tempo'];
+function P() {
+  return {
+    upperLen: +$('upperLen').value,
+    foreLen:  +$('foreLen').value,
+    mFore:    +$('mFore').value,
+    mLoad:    +$('mLoad').value,
+    ins:      +$('ins').value / 100, // m
+    orig:     +$('orig').value / 100, // fraction of upper-arm length from shoulder
+  };
+}
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+// Derived geometry. Upper-arm world angle = neutral-down (-π/2) + shoulderFlex.
+function geom() {
+  const p = P();
+  const thetaUA = -Math.PI/2 + state.shoulderFlex;
+  const elbow = {
+    x: state.shoulder.x + Math.cos(thetaUA) * p.upperLen,
+    y: state.shoulder.y + Math.sin(thetaUA) * p.upperLen,
+  };
+  const thetaFA = thetaUA + state.elbowFlex; // forearm world angle
+  const hand = {
+    x: elbow.x + Math.cos(thetaFA) * p.foreLen,
+    y: elbow.y + Math.sin(thetaFA) * p.foreLen,
+  };
+  return { ...p, thetaUA, thetaFA, elbow, hand };
+}
+
+function metrics() {
+  const G = geom();
+  // forearm com & hand offsets from elbow
+  const dxHand = G.hand.x - G.elbow.x;
+  const comX = dxHand / 2;
+  // gravity torque about elbow (z-component, positive = CCW)
+  const tauGrav = comX * (-G.mFore * g) + dxHand * (-G.mLoad * g);
+  const flexAbs = Math.abs(state.elbowFlex);
+  const arm = G.ins * Math.sin(flexAbs);
+  const F = arm > 1e-4 ? Math.abs(tauGrav) / arm : Infinity;
+  return { ...G, tauGrav, arm, F, flexAbs };
+}
+
+// canvas plumbing
 const cv = $('cv');
 const ctx = cv.getContext('2d');
-let scale = 600; // px per meter, recomputed on resize
-let cx = 0, cy = 0;
-
+let scale = 600, cx = 0, cy = 0;
 function fitCanvas() {
   const rect = cv.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
@@ -79,148 +139,71 @@ function fitCanvas() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   cx = rect.width / 2;
   cy = rect.height / 2;
-  scale = Math.min(rect.width, rect.height) * 0.7; // arm ~0.6m fits comfortably
+  scale = Math.min(rect.width, rect.height) * 0.7;
 }
-
 function w2s(p) { return { x: cx + p.x * scale, y: cy - p.y * scale }; }
 function s2w(x, y) { return { x: (x - cx) / scale, y: (cy - y) / scale }; }
-function dist(a, b) { const dx=a.x-b.x, dy=a.y-b.y; return Math.hypot(dx,dy); }
 
-function lengths() {
-  return {
-    upper: dist(pose.shoulder, pose.elbow),
-    fore:  dist(pose.elbow, pose.hand),
-  };
-}
-
-function metrics() {
-  const L = dist(pose.elbow, pose.hand);
-  // forearm angle above horizontal (positive = hand higher than elbow)
-  const phi = Math.atan2(pose.hand.y - pose.elbow.y, pose.hand.x - pose.elbow.x);
-  // upper arm direction (shoulder→elbow)
-  const ua = Math.atan2(pose.elbow.y - pose.shoulder.y, pose.elbow.x - pose.shoulder.x);
-  // forearm direction (elbow→hand)
-  const fa = phi;
-  // elbow angle = interior angle between (elbow→shoulder) and (elbow→hand)
-  // straight arm = 180° interior, but we want flexion: 0 straight, 180 fully curled
-  let interior = fa - (ua + Math.PI); // angle of forearm relative to extended upper-arm direction
-  // normalize to [-π, π]
-  while (interior > Math.PI) interior -= 2*Math.PI;
-  while (interior < -Math.PI) interior += 2*Math.PI;
-  const elbowFlex = Math.abs(interior); // radians, 0=straight, π=fully curled
-  const mFore = +$('mFore').value;
-  const mLoad = +$('mLoad').value;
-  const ins = +$('ins').value / 100;
-  // gravity torque about elbow on the forearm+load system
-  // forearm COM at midpoint, load at hand. Both gravity vectors are (0,-g).
-  // Torque = sum( r × F ) z-component, r from elbow to mass.
-  const comX = (pose.hand.x - pose.elbow.x) / 2;
-  const handX = pose.hand.x - pose.elbow.x;
-  // τ = r_x * F_y - r_y * F_x ; F = (0, -m g)
-  const tauGrav = comX * (-mFore * g) + handX * (-mLoad * g);
-  // muscle moment arm
-  const arm = ins * Math.sin(elbowFlex);
-  // muscle must resist gravity torque: F = |τ| / arm
-  const F = arm > 1e-4 ? Math.abs(tauGrav) / arm : Infinity;
-  return { L, phi, elbowFlex, tauGrav, arm, F, mFore, mLoad, ins };
-}
-
-function biceps() {
-  // visualize as line from a point on upper arm (origin near shoulder) to insertion point on forearm
-  const ins = +$('ins').value / 100;
-  const upperLen = dist(pose.shoulder, pose.elbow);
-  const originFrac = 0.15; // up the upper arm from shoulder
-  const ox = pose.shoulder.x + (pose.elbow.x - pose.shoulder.x) * originFrac;
-  const oy = pose.shoulder.y + (pose.elbow.y - pose.shoulder.y) * originFrac;
-  const foreLen = dist(pose.elbow, pose.hand);
-  const insFrac = Math.min(1, ins / Math.max(foreLen, 0.01));
-  const ix = pose.elbow.x + (pose.hand.x - pose.elbow.x) * insFrac;
-  const iy = pose.elbow.y + (pose.hand.y - pose.elbow.y) * insFrac;
-  return { origin: {x:ox,y:oy}, insertion: {x:ix,y:iy} };
-}
-
-// Range-of-motion limits (radians).
-// Shoulder: measured from straight-down (arm hanging) — sagittal flexion forward & up to 180°, extension behind to -60°.
-// Elbow: flexion from full extension (0°) to ~150°.
-const ROM = {
-  shoulder: { min: -60 * Math.PI/180, max: 180 * Math.PI/180 },
-  elbow:    { min: 0,                 max: 150 * Math.PI/180 },
-};
-
-function drawArc(center, r, a0, a1, color) {
-  // canvas y is flipped vs world; convert world angles (CCW from +x) to canvas (CW from +x)
-  const c = w2s(center);
+function drawArc(centerW, rPx, a0, a1, color) {
+  const c = w2s(centerW);
   ctx.beginPath();
   ctx.moveTo(c.x, c.y);
-  ctx.arc(c.x, c.y, r, -a1, -a0, false);
+  ctx.arc(c.x, c.y, rPx, -a1, -a0, false);
   ctx.closePath();
   ctx.fillStyle = color + '22';
   ctx.fill();
   ctx.strokeStyle = color + 'aa';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.arc(c.x, c.y, r, -a1, -a0, false);
+  ctx.arc(c.x, c.y, rPx, -a1, -a0, false);
   ctx.stroke();
 }
 
-function drawROM() {
-  // Shoulder ROM: forearm-independent. Neutral = arm hanging straight down (world angle -π/2).
-  // Allowed upper-arm direction (shoulder→elbow) sweeps from neutral - 60° (extension behind) to neutral + 180° (overhead+).
-  // We draw the arc that the elbow point can occupy.
-  const upperLen = dist(pose.shoulder, pose.elbow);
-  const neutralS = -Math.PI / 2;
-  // sagittal "forward" is +x; flexion sweeps elbow from down toward forward and up.
-  const sA = neutralS - ROM.shoulder.max; // -270° (overhead, behind via wrap) — but we want forward sweep
-  // Use forward-positive convention: angle = neutral rotated by +flex toward +x
-  // Simpler: the elbow sweeps from angle (neutral + 60°) on the back side to (neutral - 180°) overhead via forward.
-  // Treat "flexion" as rotation that moves elbow toward +x then +y. With CCW positive in world, that's negative rotation from -π/2.
-  const a0 = neutralS + ROM.shoulder.min; // back/extension side
-  const a1 = neutralS - ROM.shoulder.max; // overhead via forward (CCW negative)
-  // ensure a0 > a1 so arc sweeps clockwise in world (forward)
-  drawArc(pose.shoulder, upperLen * scale * 1.0, Math.min(a0,a1), Math.max(a0,a1), '#4a90e2');
+function drawROM(G) {
+  // Shoulder ROM arc at upper-arm length around shoulder.
+  const neutral = -Math.PI / 2;
+  const aMin = neutral + ROM.shoulder.min;
+  const aMax = neutral + ROM.shoulder.max;
+  drawArc(state.shoulder, G.upperLen * scale, Math.min(aMin, aMax), Math.max(aMin, aMax), '#4a90e2');
 
-  // Elbow ROM: forearm sweeps from full extension (continuing upper-arm direction) by up to 150° on the flexion side.
-  // Determine current flexion sign from pose.
-  const ua = Math.atan2(pose.elbow.y - pose.shoulder.y, pose.elbow.x - pose.shoulder.x);
-  const fa = Math.atan2(pose.hand.y - pose.elbow.y, pose.hand.x - pose.elbow.x);
-  let interior = fa - ua;
-  while (interior > Math.PI) interior -= 2*Math.PI;
-  while (interior < -Math.PI) interior += 2*Math.PI;
-  const sign = interior >= 0 ? 1 : -1;
-  const foreLen = dist(pose.elbow, pose.hand);
-  const extAng = ua; // forearm angle at full extension
-  const flexAng = ua + sign * ROM.elbow.max;
-  drawArc(pose.elbow, foreLen * scale, Math.min(extAng, flexAng), Math.max(extAng, flexAng), '#e2904a');
+  // Elbow ROM arc at forearm length around elbow. Forearm world angle ranges from thetaUA + ROM.elbow.min to + ROM.elbow.max.
+  const eMin = G.thetaUA + ROM.elbow.min;
+  const eMax = G.thetaUA + ROM.elbow.max;
+  drawArc(G.elbow, G.foreLen * scale, Math.min(eMin, eMax), Math.max(eMin, eMax), '#e2904a');
 }
 
-function drawBiceps() {
-  const b = biceps();
+function bicepsAttach(G) {
+  const ox = state.shoulder.x + (G.elbow.x - state.shoulder.x) * G.orig;
+  const oy = state.shoulder.y + (G.elbow.y - state.shoulder.y) * G.orig;
+  const insFrac = Math.min(1, G.ins / Math.max(G.foreLen, 0.01));
+  const ix = G.elbow.x + (G.hand.x - G.elbow.x) * insFrac;
+  const iy = G.elbow.y + (G.hand.y - G.elbow.y) * insFrac;
+  return { origin: {x:ox,y:oy}, insertion: {x:ix,y:iy} };
+}
+
+function drawBiceps(G) {
+  const b = bicepsAttach(G);
   const Bo = w2s(b.origin), Bi = w2s(b.insertion);
   const dx = Bi.x - Bo.x, dy = Bi.y - Bo.y;
   const len = Math.hypot(dx, dy);
   if (len < 4) return;
-  const ux = dx / len, uy = dy / len;        // along-muscle unit
-  const px = -uy, py = ux;                   // perpendicular
+  const ux = dx / len, uy = dy / len;
+  const px = -uy, py = ux;
 
-  // belly endpoints (tendons take ~18% at each end)
   const tendonFrac = 0.18;
   const Mo = { x: Bo.x + ux * len * tendonFrac, y: Bo.y + uy * len * tendonFrac };
   const Mi = { x: Bi.x - ux * len * tendonFrac, y: Bi.y - uy * len * tendonFrac };
   const bellyLen = len * (1 - 2 * tendonFrac);
 
-  // volume-conserving fattening: width grows as muscle shortens
-  // assume rest length ≈ 0.32 m * scale; width scales with sqrt(restLen / curLen)
   const restPx = 0.32 * scale;
   const baseW = 0.034 * scale;
-  const w = baseW * Math.sqrt(Math.max(0.6, Math.min(1.6, restPx / Math.max(len, 1))));
+  const w = baseW * Math.sqrt(clamp(restPx / Math.max(len, 1), 0.6, 1.6));
 
-  // belly outline: cubic bezier on each side
   const c1o = { x: Mo.x + ux * bellyLen * 0.25 + px * w, y: Mo.y + uy * bellyLen * 0.25 + py * w };
   const c2o = { x: Mi.x - ux * bellyLen * 0.25 + px * w, y: Mi.y - uy * bellyLen * 0.25 + py * w };
   const c1i = { x: Mi.x - ux * bellyLen * 0.25 - px * w, y: Mi.y - uy * bellyLen * 0.25 - py * w };
   const c2i = { x: Mo.x + ux * bellyLen * 0.25 - px * w, y: Mo.y + uy * bellyLen * 0.25 - py * w };
 
-  // belly fill with soft gradient
   const gx = (Mo.x + Mi.x) / 2, gy = (Mo.y + Mi.y) / 2;
   const grad = ctx.createRadialGradient(gx - px*w*0.4, gy - py*w*0.4, 1, gx, gy, w * 1.6);
   grad.addColorStop(0, '#e85d4a');
@@ -231,15 +214,10 @@ function drawBiceps() {
   ctx.bezierCurveTo(c1o.x, c1o.y, c2o.x, c2o.y, Mi.x, Mi.y);
   ctx.bezierCurveTo(c1i.x, c1i.y, c2i.x, c2i.y, Mo.x, Mo.y);
   ctx.closePath();
-  ctx.fillStyle = grad;
-  ctx.fill();
-  ctx.strokeStyle = '#5a140c';
-  ctx.lineWidth = 1.2;
-  ctx.stroke();
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.strokeStyle = '#5a140c'; ctx.lineWidth = 1.2; ctx.stroke();
 
-  // muscle striations (thin curves following the belly)
-  ctx.strokeStyle = 'rgba(90,20,12,0.35)';
-  ctx.lineWidth = 0.8;
+  ctx.strokeStyle = 'rgba(90,20,12,0.35)'; ctx.lineWidth = 0.8;
   for (let i = 1; i <= 3; i++) {
     const off = (i - 2) * w * 0.45;
     ctx.beginPath();
@@ -252,87 +230,69 @@ function drawBiceps() {
     ctx.stroke();
   }
 
-  // tendons (thin tapered lines at each end)
-  ctx.strokeStyle = '#ddd2b8';
-  ctx.lineWidth = 3;
-  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#ddd2b8'; ctx.lineWidth = 3; ctx.lineCap = 'round';
   ctx.beginPath(); ctx.moveTo(Bo.x, Bo.y); ctx.lineTo(Mo.x, Mo.y); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(Bi.x, Bi.y); ctx.lineTo(Mi.x, Mi.y); ctx.stroke();
 
-  // dotted line of action on top
-  ctx.strokeStyle = 'rgba(40,40,40,0.7)';
-  ctx.lineWidth = 1.2;
+  ctx.strokeStyle = 'rgba(40,40,40,0.7)'; ctx.lineWidth = 1.2;
   ctx.setLineDash([5, 4]);
   ctx.beginPath(); ctx.moveTo(Bo.x, Bo.y); ctx.lineTo(Bi.x, Bi.y); ctx.stroke();
   ctx.setLineDash([]);
 
-  // insertion/origin dots
   for (const p of [Bo, Bi]) {
-    ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI*2);
-    ctx.fillStyle = '#222'; ctx.fill();
-    ctx.beginPath(); ctx.arc(p.x, p.y, 1.8, 0, Math.PI*2);
-    ctx.fillStyle = '#fff'; ctx.fill();
+    ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI*2); ctx.fillStyle = '#222'; ctx.fill();
+    ctx.beginPath(); ctx.arc(p.x, p.y, 1.8, 0, Math.PI*2); ctx.fillStyle = '#fff'; ctx.fill();
   }
 }
 
 function draw() {
-  const r = ctx.canvas.getBoundingClientRect ? null : null;
   ctx.clearRect(0, 0, cv.width, cv.height);
-  // grid / horizon
-  ctx.strokeStyle = '#8883';
-  ctx.lineWidth = 1;
+  ctx.strokeStyle = '#8883'; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(0, cy); ctx.lineTo(cv.width, cy); ctx.stroke();
-  // gravity arrow
+
   ctx.strokeStyle = '#888'; ctx.fillStyle = '#888';
   ctx.beginPath(); ctx.moveTo(24, 18); ctx.lineTo(24, 56); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(24,58); ctx.lineTo(20,52); ctx.lineTo(28,52); ctx.closePath(); ctx.fill();
   ctx.font = '12px system-ui'; ctx.fillText('g', 32, 42);
 
-  const S = w2s(pose.shoulder), E = w2s(pose.elbow), H = w2s(pose.hand);
+  const G = geom();
+  drawROM(G);
 
-  // ROM arcs (drawn underneath limbs)
-  drawROM();
-
-  // upper arm
+  const S = w2s(state.shoulder), E = w2s(G.elbow), H = w2s(G.hand);
   ctx.lineWidth = 12; ctx.lineCap = 'round';
   ctx.strokeStyle = '#4a90e2';
   ctx.beginPath(); ctx.moveTo(S.x, S.y); ctx.lineTo(E.x, E.y); ctx.stroke();
-  // forearm
   ctx.strokeStyle = '#e2904a';
   ctx.beginPath(); ctx.moveTo(E.x, E.y); ctx.lineTo(H.x, H.y); ctx.stroke();
 
-  // biceps muscle (drawn on top of limbs so insertions sit visibly on the bones)
-  drawBiceps();
+  drawBiceps(G);
 
-  // joints
   ctx.fillStyle = '#222';
   for (const p of [S, E, H]) { ctx.beginPath(); ctx.arc(p.x, p.y, 8, 0, Math.PI*2); ctx.fill(); }
   ctx.fillStyle = '#fff';
   for (const p of [S, E, H]) { ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, Math.PI*2); ctx.fill(); }
 
-  // load
-  const m = metrics();
-  if (m.mLoad > 0) {
-    const r = 7 + m.mLoad * 0.7;
+  if (G.mLoad > 0) {
+    const r = 7 + G.mLoad * 0.7;
     ctx.fillStyle = 'rgba(192,57,43,0.85)';
     ctx.beginPath(); ctx.arc(H.x, H.y, r, 0, Math.PI*2); ctx.fill();
     ctx.fillStyle = '#fff'; ctx.font = 'bold 11px system-ui'; ctx.textAlign='center'; ctx.textBaseline='middle';
-    ctx.fillText(m.mLoad + 'kg', H.x, H.y);
+    ctx.fillText(G.mLoad + 'kg', H.x, H.y);
     ctx.textAlign='start'; ctx.textBaseline='alphabetic';
   }
 
-  // labels
   ctx.fillStyle = '#888'; ctx.font = '12px system-ui';
   ctx.fillText('shoulder', S.x + 12, S.y - 10);
   ctx.fillText('elbow',    E.x + 12, E.y - 10);
   ctx.fillText('hand',     H.x + 12, H.y - 10);
 }
 
-// drag handling
-let drag = null; // { joint: 'shoulder'|'elbow'|'hand', shift: bool, lockedUpper?: number }
+// ---- drag handling with ROM clamping ----
+let drag = null;
 function pickJoint(x, y) {
-  const pts = { shoulder: w2s(pose.shoulder), elbow: w2s(pose.elbow), hand: w2s(pose.hand) };
-  let best = null, bestD = 22; // px
+  const G = geom();
+  const pts = { shoulder: w2s(state.shoulder), elbow: w2s(G.elbow), hand: w2s(G.hand) };
+  let best = null, bestD = 22;
   for (const k of Object.keys(pts)) {
     const d = Math.hypot(pts[k].x - x, pts[k].y - y);
     if (d < bestD) { bestD = d; best = k; }
@@ -349,35 +309,28 @@ cv.addEventListener('pointerdown', ev => {
   if (!j) return;
   cv.setPointerCapture(ev.pointerId);
   cv.classList.add('dragging');
-  drag = { joint: j, shift: ev.shiftKey, lockedUpper: dist(pose.shoulder, pose.elbow), lockedFore: dist(pose.elbow, pose.hand) };
+  drag = { joint: j };
 });
 cv.addEventListener('pointermove', ev => {
   if (!drag) return;
   const p = pointerPos(ev);
   const w = s2w(p.x, p.y);
   if (drag.joint === 'shoulder') {
-    // translate whole arm so shoulder follows pointer
-    const dx = w.x - pose.shoulder.x, dy = w.y - pose.shoulder.y;
-    pose.shoulder.x += dx; pose.shoulder.y += dy;
-    pose.elbow.x += dx;    pose.elbow.y += dy;
-    pose.hand.x += dx;     pose.hand.y += dy;
+    state.shoulder.x = w.x; state.shoulder.y = w.y;
   } else if (drag.joint === 'elbow') {
-    if (ev.shiftKey || drag.shift) {
-      // keep upper-arm length: elbow on circle around shoulder
-      const a = Math.atan2(w.y - pose.shoulder.y, w.x - pose.shoulder.x);
-      const oldElbow = { ...pose.elbow };
-      pose.elbow.x = pose.shoulder.x + Math.cos(a) * drag.lockedUpper;
-      pose.elbow.y = pose.shoulder.y + Math.sin(a) * drag.lockedUpper;
-      // move hand by same delta to preserve forearm orientation? simpler: keep forearm vector fixed in world
-      const ddx = pose.elbow.x - oldElbow.x, ddy = pose.elbow.y - oldElbow.y;
-      pose.hand.x += ddx; pose.hand.y += ddy;
-    } else {
-      const dx = w.x - pose.elbow.x, dy = w.y - pose.elbow.y;
-      pose.elbow.x = w.x; pose.elbow.y = w.y;
-      pose.hand.x += dx; pose.hand.y += dy; // forearm rides along
-    }
+    // desired world angle from shoulder to pointer; convert back to shoulderFlex
+    const a = Math.atan2(w.y - state.shoulder.y, w.x - state.shoulder.x);
+    let flex = a - (-Math.PI / 2); // shoulderFlex = a − neutral
+    while (flex > Math.PI) flex -= 2*Math.PI;
+    while (flex < -Math.PI) flex += 2*Math.PI;
+    state.shoulderFlex = clamp(flex, ROM.shoulder.min, ROM.shoulder.max);
   } else if (drag.joint === 'hand') {
-    pose.hand.x = w.x; pose.hand.y = w.y;
+    const G = geom();
+    const a = Math.atan2(w.y - G.elbow.y, w.x - G.elbow.x);
+    let flex = a - G.thetaUA;
+    while (flex > Math.PI) flex -= 2*Math.PI;
+    while (flex < -Math.PI) flex += 2*Math.PI;
+    state.elbowFlex = clamp(flex, ROM.elbow.min, ROM.elbow.max);
   }
   update();
 });
@@ -391,55 +344,152 @@ cv.addEventListener('pointerup', endDrag);
 cv.addEventListener('pointercancel', endDrag);
 
 function updatePlot() {
-  // sweep elbow flexion 0..170°, holding upper-arm orientation and forearm length fixed.
-  const ua = Math.atan2(pose.elbow.y - pose.shoulder.y, pose.elbow.x - pose.shoulder.x);
-  const L = dist(pose.elbow, pose.hand);
-  const mFore = +$('mFore').value;
-  const mLoad = +$('mLoad').value;
-  const ins = +$('ins').value / 100;
+  const G = geom();
+  const sign = state.elbowFlex >= 0 ? 1 : -1;
   const xs = [], ys = [];
-  // figure out current elbow angle to mark
-  const m = metrics();
-  // determine sign of current flexion (which side of upper-arm is forearm on)
-  const fa = Math.atan2(pose.hand.y - pose.elbow.y, pose.hand.x - pose.elbow.x);
-  let interior = fa - (ua + Math.PI);
-  while (interior > Math.PI) interior -= 2*Math.PI;
-  while (interior < -Math.PI) interior += 2*Math.PI;
-  const sign = interior >= 0 ? 1 : -1;
-  for (let degF = 0; degF <= 170; degF += 2) {
-    const flex = degF * Math.PI / 180;
-    const fAng = ua + Math.PI + sign * flex; // forearm world angle for this flex
-    const handDx = Math.cos(fAng) * L;
-    const comX = handDx / 2;
-    const tau = comX * (-mFore * g) + handDx * (-mLoad * g);
-    const arm = ins * Math.sin(flex);
+  for (let degF = 0; degF <= 150; degF += 2) {
+    const flex = degF * D2R;
+    const fAng = G.thetaUA + sign * flex;
+    const dxHand = Math.cos(fAng) * G.foreLen;
+    const comX = dxHand / 2;
+    const tau = comX * (-G.mFore * g) + dxHand * (-G.mLoad * g);
+    const arm = G.ins * Math.sin(flex);
     const F = arm > 1e-4 ? Math.abs(tau) / arm : null;
     xs.push(degF); ys.push(F);
   }
+  const m = metrics();
   Plotly.react('plot', [
     { x: xs, y: ys, mode: 'lines', line: { color: '#4a90e2', width: 2 }, name: 'biceps force' },
-    { x: [m.elbowFlex * 180 / Math.PI], y: [isFinite(m.F) ? m.F : null], mode: 'markers', marker: { color: '#c0392b', size: 11 }, name: 'current' },
+    { x: [m.flexAbs * R2D], y: [isFinite(m.F) ? m.F : null], mode: 'markers', marker: { color: '#c0392b', size: 11 }, name: 'current' },
   ], {
     margin: { t: 10, r: 10, b: 40, l: 55 },
-    xaxis: { title: 'elbow flexion (°)' },
+    xaxis: { title: 'elbow flexion (°)', range: [0, 150] },
     yaxis: { title: 'biceps force (N)', rangemode: 'tozero' },
     showlegend: false,
   }, { displayModeBar: false, responsive: true });
 }
 
+function syncReadouts() {
+  $('upperLenV').value = (+$('upperLen').value).toFixed(2) + ' m';
+  $('foreLenV').value  = (+$('foreLen').value).toFixed(2) + ' m';
+  $('mForeV').value    = (+$('mFore').value).toFixed(2) + ' kg';
+  $('mLoadV').value    = (+$('mLoad').value).toFixed(1) + ' kg';
+  $('insV').value      = (+$('ins').value).toFixed(1) + ' cm';
+  $('origV').value     = (+$('orig').value).toFixed(0) + ' % up upper arm';
+  $('tempoV').value    = (+$('tempo').value).toFixed(1) + ' s';
+}
+
+// Per-rep work (J) and impulse (N·s) at current pose's shoulder angle, sweeping elbow 0→150°→0.
+// Assumes constant angular velocity through both concentric and eccentric phases.
+function repIntegrals() {
+  const G = geom();
+  const tempo = +$('tempo').value;        // seconds per full rep (con + ecc)
+  const flexEnd = ROM.elbow.max;
+  // angular speed: full cycle covers 2·flexEnd radians in `tempo` seconds
+  const omega = (2 * flexEnd) / tempo;    // rad/s
+  const N = 80;
+  const dFlex = flexEnd / N;
+  const sign = state.elbowFlex >= 0 ? 1 : -1;
+  let W = 0, I = 0;
+  // forearm world angle as a function of flex
+  const elbowY = state.shoulder.y + Math.sin(G.thetaUA) * G.upperLen;
+  for (let i = 0; i < N; i++) {
+    const f0 = i * dFlex, f1 = (i + 1) * dFlex;
+    const fm = (f0 + f1) / 2;
+    const tFA = G.thetaUA + sign * fm;
+    const dxHand = Math.cos(tFA) * G.foreLen;
+    const tau = (dxHand/2) * (-G.mFore * g) + dxHand * (-G.mLoad * g);
+    const arm = G.ins * Math.sin(fm);
+    const F = arm > 1e-4 ? Math.abs(tau) / arm : 0;
+    // muscle shortening per radian of elbow flex ≈ moment arm (ds = r·dθ)
+    const ds = arm * dFlex;       // m of muscle length change (one direction)
+    const dt = dFlex / omega;     // s spent in this slice (one direction)
+    W += F * ds * 2;              // concentric + eccentric (same |F|, same |ds|)
+    I += F * dt * 2;              // total time-under-tension impulse
+  }
+  return { W, I, tempo };
+}
+
 function update() {
+  syncReadouts();
   const m = metrics();
-  $('rAngle').textContent = (m.elbowFlex * 180 / Math.PI).toFixed(0);
-  $('rPhi').textContent   = (m.phi * 180 / Math.PI).toFixed(0);
-  $('rTau').textContent   = m.tauGrav.toFixed(2);
-  $('rArm').textContent   = (m.arm * 100).toFixed(2);
-  $('rF').textContent     = isFinite(m.F) ? m.F.toFixed(0) : '∞';
-  $('rFkg').textContent   = isFinite(m.F) ? (m.F / g).toFixed(1) : '∞';
+  $('rAngle').textContent    = (m.flexAbs * R2D).toFixed(0);
+  $('rShoulder').textContent = (state.shoulderFlex * R2D).toFixed(0);
+  $('rTau').textContent      = m.tauGrav.toFixed(2);
+  $('rArm').textContent      = (m.arm * 100).toFixed(2);
+  $('rF').textContent        = isFinite(m.F) ? m.F.toFixed(0) : '∞';
+  $('rFkg').textContent      = isFinite(m.F) ? (m.F / g).toFixed(1) : '∞';
+  const ri = repIntegrals();
+  $('rWrep').textContent     = ri.W.toFixed(2);
+  $('rIrep').textContent     = ri.I.toFixed(1);
   draw();
   updatePlot();
 }
 
-['mFore','mLoad','ins'].forEach(id => $(id).addEventListener('input', update));
+// ---- optimizers ----
+// Curl work: integrate biceps force × muscle-shortening over a full 0→150° elbow flexion at fixed shoulder angle.
+// Equivalent to gravitational work on (forearm COM + load) since the biceps is the sole flexor in this model.
+function curlWork(shoulderFlex) {
+  const G = geom();
+  const thetaUA = -Math.PI/2 + shoulderFlex;
+  const elbowY = state.shoulder.y + Math.sin(thetaUA) * G.upperLen;
+  const heights = (flex) => {
+    const tFA = thetaUA + flex;
+    return {
+      com:  elbowY + Math.sin(tFA) * G.foreLen / 2,
+      hand: elbowY + Math.sin(tFA) * G.foreLen,
+    };
+  };
+  const N = 60, flexEnd = ROM.elbow.max;
+  let W = 0;
+  for (let i = 0; i < N; i++) {
+    const a = heights((i / N) * flexEnd);
+    const b = heights(((i + 1) / N) * flexEnd);
+    W += G.mFore * g * (b.com - a.com) + G.mLoad * g * (b.hand - a.hand);
+  }
+  return W; // J; sign of work depends on whether load goes up or down through the curl
+}
+
+function findOptCurlWork() {
+  let best = { sh: 0, W: -Infinity };
+  for (let deg = ROM.shoulder.min * R2D; deg <= ROM.shoulder.max * R2D; deg += 1) {
+    const sh = deg * D2R;
+    const W = Math.abs(curlWork(sh));
+    if (W > best.W) best = { sh, W };
+  }
+  state.shoulderFlex = best.sh;
+  state.elbowFlex = ROM.elbow.max / 2; // sit mid-curl for visualization
+  update();
+  $('optInfo').textContent = `→ shoulder ${(best.sh*R2D).toFixed(0)}°, |W| over full curl ≈ ${best.W.toFixed(1)} J`;
+}
+
+// Peak biceps force, restricting elbow to [10°,140°] to avoid the moment-arm singularity at the ends.
+function findOptPeakForce() {
+  const G0 = geom();
+  let best = { sh: 0, fl: 0, F: -Infinity };
+  for (let degS = ROM.shoulder.min*R2D; degS <= ROM.shoulder.max*R2D; degS += 2) {
+    const sh = degS * D2R;
+    const thetaUA = -Math.PI/2 + sh;
+    for (let degF = 10; degF <= 140; degF += 1) {
+      const flex = degF * D2R;
+      const tFA = thetaUA + flex;
+      const dxHand = Math.cos(tFA) * G0.foreLen;
+      const tau = (dxHand/2) * (-G0.mFore * g) + dxHand * (-G0.mLoad * g);
+      const arm = G0.ins * Math.sin(flex);
+      const F = Math.abs(tau) / arm;
+      if (F > best.F) best = { sh, fl: flex, F };
+    }
+  }
+  state.shoulderFlex = best.sh;
+  state.elbowFlex = best.fl;
+  update();
+  $('optInfo').textContent = `→ shoulder ${(best.sh*R2D).toFixed(0)}°, elbow ${(best.fl*R2D).toFixed(0)}°, F ≈ ${best.F.toFixed(0)} N (${(best.F/g).toFixed(1)} kgf)`;
+}
+
+$('optWork').addEventListener('click', findOptCurlWork);
+$('optForce').addEventListener('click', findOptPeakForce);
+
+params.forEach(id => $(id).addEventListener('input', update));
 window.addEventListener('resize', () => { fitCanvas(); update(); });
 fitCanvas();
 update();
